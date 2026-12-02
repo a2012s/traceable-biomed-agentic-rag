@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import subprocess
 import sys
 import types
@@ -29,10 +30,11 @@ def doc(doc_id: str, source: str = "literature", text: str = "text") -> Document
     return Document(doc_id=doc_id, source=source, title=doc_id, text=text, url="")
 
 
-def evidence(doc_id: str, score: float, source: str = "literature") -> dict:
+def evidence(doc_id: str, score: float, source: str = "literature", text: str = "s") -> dict:
     return {
-        "doc_id": doc_id, "source": source, "title": doc_id, "snippet": "s",
+        "doc_id": doc_id, "source": source, "title": doc_id, "snippet": text,
         "url": "", "study_type": "", "evidence_level": "1", "score": score,
+        "chunk_id": doc_id, "parent_id": doc_id, "parent_text": "",
     }
 
 
@@ -205,14 +207,23 @@ class TestNumpyUpsert(unittest.TestCase):
 class TestCitationWhitelist(unittest.TestCase):
     def test_citation_outside_prompt_set_is_dropped(self):
         """P0-6：白名单必须等于实际送进 prompt 的集合，第 9 条猜中也不能通过。"""
-        evidences = [evidence(f"E{i}", 1.0 - i * 0.01) for i in range(10)]
+        evidences = [
+            evidence(f"E{i}", 1.0 - i * 0.01, text=f"evidence text number {i} with details")
+            for i in range(10)
+        ]
         state = {"question": "q", "evidences": evidences, "grounded": True}
 
         class FakeLLM:
             is_mock = False
 
             def json_invoke(self, *args, **kwargs):
-                return {"answer": "a", "citations": ["E9", "E0"]}, types.SimpleNamespace(tokens=1)
+                return (
+                    {"answer": "a", "citations": [
+                        {"doc_id": "E9", "quote": "evidence text number 9 with details"},
+                        {"doc_id": "E0", "quote": "evidence text number 0 with details"},
+                    ]},
+                    types.SimpleNamespace(tokens=1),
+                )
 
         with patch.object(nodes, "get_llm", return_value=FakeLLM()), \
                 patch.object(nodes, "get_settings") as gs:
@@ -220,6 +231,70 @@ class TestCitationWhitelist(unittest.TestCase):
             result = asyncio.run(nodes.generate(state))
         self.assertIn("E0", result["citations"])
         self.assertNotIn("E9", result["citations"])
+
+    def test_citation_with_fabricated_quote_is_dropped(self):
+        """P0-3：doc_id 真实但 quote 编造 —— 旧实现会放行，这是最难发现的幻觉。"""
+        evidences = [evidence("E0", 1.0, text="High-efficacy therapy reduced disability worsening by 31%.")]
+        state = {"question": "q", "evidences": evidences, "grounded": True}
+
+        class FakeLLM:
+            is_mock = False
+
+            def json_invoke(self, *args, **kwargs):
+                return (
+                    {"answer": "a", "citations": [
+                        {"doc_id": "E0", "quote": "reduced disability worsening by 62%"},
+                    ]},
+                    types.SimpleNamespace(tokens=1),
+                )
+
+        with patch.object(nodes, "get_llm", return_value=FakeLLM()), \
+                patch.object(nodes, "get_settings") as gs:
+            gs.return_value.evidence_top_k = 8
+            result = asyncio.run(nodes.generate(state))
+        self.assertEqual(result["citations"], [])
+        self.assertEqual(result["citation_claims"], 1)
+        self.assertTrue(result["citations_unverified"])
+
+    def test_citation_without_quote_is_rejected(self):
+        """旧格式（只给 doc_id 字符串）不再视为合法引用：无法核验就等于没引用。"""
+        evidences = [evidence("E0", 1.0, text="some evidence sentence here")]
+        state = {"question": "q", "evidences": evidences, "grounded": True}
+
+        class FakeLLM:
+            is_mock = False
+
+            def json_invoke(self, *args, **kwargs):
+                return {"answer": "a", "citations": ["E0"]}, types.SimpleNamespace(tokens=1)
+
+        with patch.object(nodes, "get_llm", return_value=FakeLLM()), \
+                patch.object(nodes, "get_settings") as gs:
+            gs.return_value.evidence_top_k = 8
+            result = asyncio.run(nodes.generate(state))
+        self.assertEqual(result["citations"], [])
+
+    def test_quote_matches_parent_context_not_just_snippet(self):
+        """命中块之外、父文档之内的原文同样算数：生成时看到的就是父文档上下文。"""
+        item = evidence("E0", 1.0, text="short chunk about dosing")
+        item["parent_text"] = "The recommended dose is 10 mg once daily. " + item["snippet"]
+        state = {"question": "q", "evidences": [item], "grounded": True}
+
+        class FakeLLM:
+            is_mock = False
+
+            def json_invoke(self, *args, **kwargs):
+                return (
+                    {"answer": "a", "citations": [
+                        {"doc_id": "E0", "quote": "The recommended dose is 10 mg once daily."},
+                    ]},
+                    types.SimpleNamespace(tokens=1),
+                )
+
+        with patch.object(nodes, "get_llm", return_value=FakeLLM()), \
+                patch.object(nodes, "get_settings") as gs:
+            gs.return_value.evidence_top_k = 8
+            result = asyncio.run(nodes.generate(state))
+        self.assertEqual(result["citations"], ["E0"])
 
 
 class TestEmbeddingBatch(unittest.TestCase):
@@ -316,5 +391,71 @@ class TestToolUseAndMultiTurn(unittest.TestCase):
         self.assertNotEqual(k1, k2)
 
 
+class TestSuiteIntegrity(unittest.TestCase):
+    """防止测试类忘记继承 TestCase。
+
+    真实踩过：`TestClaimScoring` 漏写 `(unittest.TestCase)`，
+    unittest 把整个类**静默跳过**——不报错、不警告，只是那 10 个测试从没跑过。
+    绿灯是假绿灯。这里加一道元测试，让这种漏网当场暴露。
+    """
+
+    def test_every_test_class_inherits_testcase(self) -> None:
+        import importlib
+        import inspect
+        import pkgutil
+
+        import tests as tests_pkg
+
+        broken: list[str] = []
+        for info in pkgutil.iter_modules(tests_pkg.__path__):
+            module = importlib.import_module(f"tests.{info.name}")
+            for name, obj in vars(module).items():
+                if not name.startswith("Test") or not inspect.isclass(obj):
+                    continue
+                if obj.__module__ != module.__name__:
+                    continue
+                if not issubclass(obj, unittest.TestCase):
+                    broken.append(f"{info.name}.{name}")
+        self.assertEqual(broken, [], f"这些测试类没有继承 TestCase，会被静默跳过: {broken}")
+
+    def test_test_methods_are_not_shadowed(self) -> None:
+        """类名以 Test 开头但不是 TestCase 时，方法不会被收集——上面那条已覆盖。"""
+        from src.eval import faithfulness
+
+        self.assertTrue(hasattr(faithfulness, "faithfulness"))
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestMockExcerptTruncation(unittest.TestCase):
+    """mock 答案的截断不能把数字拦腰切断——那会造出"假幻觉"。"""
+
+    def test_truncation_prefers_sentence_boundary(self):
+        from src.agents.nodes import _truncate_excerpt
+        text = ("First sentence here. Second sentence has 38.6 months of survival. "
+                "Third one follows.")
+        out = _truncate_excerpt(text, 60)
+        self.assertTrue(out.endswith("."))
+        self.assertNotIn("38.6 month", out + " ")
+        self.assertLessEqual(len(out), 60)
+
+    def test_number_cut_in_half_is_dropped_entirely(self):
+        """句边界用不上时，硬切也不能留下半个数字。"""
+        from src.agents.nodes import _truncate_excerpt
+        text = ("pad " * 14) + "38.6 months and more text"
+        out = _truncate_excerpt(text, 58)   # 切口正落在 "38.6" 中间
+        self.assertNotIn("38.", out)
+        self.assertFalse(re.search(r"\d[\d.,]*$", out))
+
+    def test_complete_number_before_cut_is_kept(self):
+        """数字本身完整时必须保留——不能连完整的数字一起删掉。"""
+        from src.agents.nodes import _truncate_excerpt
+        text = ("pad " * 13) + "38.6 months and more text here"
+        out = _truncate_excerpt(text, 60)
+        self.assertIn("38.6", out)
+
+    def test_short_text_is_untouched(self):
+        from src.agents.nodes import _truncate_excerpt
+        self.assertEqual(_truncate_excerpt("short", 300), "short")

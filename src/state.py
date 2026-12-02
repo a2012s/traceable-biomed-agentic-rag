@@ -16,23 +16,36 @@ def merge_dict(left: dict | None, right: dict | None) -> dict:
     return out
 
 
+def evidence_key(item: dict) -> tuple[str, str]:
+    """证据唯一键：(数据源, 检索单元 id)。
+
+    早期只用 doc_id 去重，隐含假设"doc_id 全局唯一"。真实数据里同一个 ID
+    跨源复用的情形是存在的（同一 PMID 同时进文献库与内部报告库），
+    此时后到的证据会被误判为重复而丢弃。加上 source 才能表达"同一个 ID 的不同来源"。
+    """
+    return (str(item.get("source", "")), str(item.get("doc_id", "")))
+
+
 def merge_evidences(left: list | None, right: list | None) -> list:
-    """按 doc_id 去重后追加，同 ID 保留分数更高的那条。
+    """按 (source, doc_id) 去重后追加，同键保留分数更高的那条。
 
     两个场景必须去重而非覆盖：
     - 并行 agent 会召回同一篇文档（文献既进 BM25 也进向量召回）；
     - 反思回流会重新检索到上一轮已有的证据。
     早期实现用「哨兵清空」，代价是反思一轮就把上一轮有效证据全丢了，
     端到端 Recall 反而低于单轮检索（实测 0.868 vs 0.903）。改为累积+去重后修复。
+
+    注意这里只做"检索单元级"去重：同一篇长文档的多个 chunk 会同时保留，
+    交给 fuse 节点按父文档做第二层去重（否则候选阶段就丢块，等于自废切分）。
     """
     merged = list(left or [])
-    index = {e["doc_id"]: i for i, e in enumerate(merged)}
+    index = {evidence_key(e): i for i, e in enumerate(merged)}
     for item in right or []:
         if not isinstance(item, dict) or "doc_id" not in item:
             continue
-        pos = index.get(item["doc_id"])
+        pos = index.get(evidence_key(item))
         if pos is None:
-            index[item["doc_id"]] = len(merged)
+            index[evidence_key(item)] = len(merged)
             merged.append(item)
         elif item.get("score", 0.0) > merged[pos].get("score", 0.0):
             merged[pos] = item
@@ -40,7 +53,7 @@ def merge_evidences(left: list | None, right: list | None) -> list:
 
 
 class Evidence(TypedDict):
-    doc_id: str
+    doc_id: str          # 检索单元 id：切分后形如 "PMID:x#c1"，未切分即父文档 id
     source: str          # literature | clinical | report | kg
     title: str
     snippet: str
@@ -48,6 +61,13 @@ class Evidence(TypedDict):
     study_type: str
     evidence_level: str  # 1=系统评价/RCT, 2=队列, 3=病例, 4=专家意见
     score: float
+    # ---- 父子检索 ----
+    # chunk_id:   命中块自身的 id（= doc_id）
+    # parent_id:  父文档 id；短文档与 doc_id 相同
+    # parent_text: 父文档原文，由 fuse 节点回填，供生成与引用校验使用
+    chunk_id: str
+    parent_id: str
+    parent_text: str
 
 
 class TraceEntry(TypedDict):
@@ -92,4 +112,10 @@ class AgentState(TypedDict, total=False):
     review_payload: dict      # 中断时给前端的确认单（恢复后回填，便于前端复现上下文）
     answer: str
     citations: list[str]
+    # 引用核验：模型声称的引用数 vs 其中 quote 能在证据原文里找到的数量。
+    # 只校验 doc_id 是否存在是不够的——模型可以引用一篇真实存在但内容
+    # 根本不支持该结论的文档，这种"合法 ID + 错误归属"最难被发现。
+    citation_claims: int
+    citations_verified: list[str]
+    citations_unverified: list[str]
     final: str

@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
-[![Tests](https://img.shields.io/badge/tests-76%20passing-brightgreen.svg)](tests)
+[![Tests](https://img.shields.io/badge/tests-160%20passing-brightgreen.svg)](tests)
 [![CI](https://github.com/a2012s/traceable-biomed-agentic-rag/actions/workflows/ci.yml/badge.svg)](https://github.com/a2012s/traceable-biomed-agentic-rag/actions)
 
 [中文文档](README.md)
@@ -34,7 +34,7 @@ uv pip install -e ".[real-vector]"
 
 python run.py "What is the diagnostic criteria for MS?"
 python eval.py                                  # retrieval evaluation, seconds, no tokens burned
-python -m unittest discover -s tests -t .       # 76 unit / behavior tests
+python -m unittest discover -s tests -t .       # 160 unit / behavior tests
 ```
 
 `pip` works too: `pip install -e ".[real-vector]"`.
@@ -93,67 +93,142 @@ fills gaps with invention. This project puts one engineering constraint on each 
 
 ## 4. Measured Results (offline, reproducible)
 
-A 12-case golden set (9 dev / 3 test holdout) covering four data domains, abbreviation
-disambiguation, and cross-domain distractors. `python eval.py` reproduces retrieval metrics in
-seconds; `LLM_PROVIDER=mock python eval.py --full` reproduces end-to-end metrics without a key.
-Every run writes per-case details and 95% bootstrap confidence intervals to `eval_runs/<timestamp>/`,
-so a metric regression can be traced to specific cases.
+A 56-case golden set (44 dev / 12 test) covering four data domains, abbreviation disambiguation,
+cross-domain distractors, long-guideline details, and single-document questions. Relevance is graded
+on three levels (2 = essential / 1 = supporting), so besides Recall / MRR / Precision we can also
+report **nDCG@5** and **essential-evidence recall** — under binary relevance, "essential document at
+rank 1" and "at rank 5" score identically, and only nDCG can tell them apart.
 
-**Reading note**: Row 1 is retrieval-only (pre-linking). Rows 2–3 use the pre-entity-linking
-ablations and require `ENTITY_LINKING=0`. Row 4 is the current default (`ENTITY_LINKING=1`).
-These are measurements under different configurations, not different versions of one configuration.
+Each row below changes exactly one variable, on the same golden set and the same embedding.
+Reproduce with `python scripts/ab_eval.py`.
 
-| Configuration | Recall@5 | MRR | Precision@5 | Citation precision | Distractor leakage | Evidence sufficiency |
+| Configuration | Recall@5 | MRR | nDCG@5 | Essential recall | P@5 | ms/query |
 |---|---|---|---|---|---|---|
-| Single-path global retrieval (baseline) | 0.917 | 0.917 | 0.639 | — | — | — |
-| Multi-agent · orchestrator-pruned domains (`WIDE_RECALL=0`) | 0.951 | 1.000 | 0.800 | 0.812 | 0.083 | 0.833 |
-| Multi-agent · wide recall + cross-domain fusion (before entity linking) | **0.972** | **1.000** | 0.775 | 0.792 | 0.153 | **0.833** |
-| **Multi-agent · wide recall + entity linking (default)** | 0.910 | 0.958 | **0.786** | **0.799** | **0.083** | 0.833 |
+| RRF straight (no re-rank) | 0.790 | 0.693 | 0.638 | 0.830 | 0.397 | 0.4 |
+| **+ built-in re-rank (default)** | **0.818** | **0.797** | **0.749** | **0.893** | 0.412 | 1.0 |
+| + chunking 320 | 0.802 | 0.803 | 0.738 | 0.857 | 0.403 | 1.5 |
+| hash vectors instead of tfidf | 0.524 | 0.521 | 0.448 | 0.637 | 0.200 | 0.9 |
+| entity linking off | 0.827 | 0.807 | 0.758 | 0.911 | 0.415 | 1.0 |
 
-Reproduction commands (top to bottom):
+End-to-end (`LLM_PROVIDER=mock python eval.py --full`): Recall 0.821 / MRR 0.783 / nDCG 0.733 /
+citation precision 0.454 / citation support rate 0.964 / distractor leakage 0.304 /
+evidence sufficiency 0.839.
 
-```bash
-ENTITY_LINKING=0 python eval.py                                              # baseline (retrieval-only)
-WIDE_RECALL=0 ENTITY_LINKING=0 LLM_PROVIDER=mock python eval.py --full       # narrow recall
-WIDE_RECALL=1 ENTITY_LINKING=0 LLM_PROVIDER=mock python eval.py --full       # wide recall (pre-linking)
-LLM_PROVIDER=mock python eval.py --full                                      # default (linking on)
-```
+What this table is really about is not "the default is best" but **every change can be falsified by
+metrics**:
 
-Same golden set and embedding throughout; only environment variables change. Running plain
-`python eval.py` with `ENTITY_LINKING=1` (default) gives retrieval-only MRR 0.875, not the baseline's
-0.917 — the expected effect of down-weighting the alternate sense of eGFR/EGFR.
+1. **Re-ranking is the only large positive**: MRR 0.693 → 0.797, nDCG 0.638 → 0.749. The cost is
+   latency, 0.4ms → 1.0ms per query — and that is still only IDF-weighted cosine. Swapping in a real
+   cross-encoder moves latency into the tens of milliseconds; that is where the real trade-off lives.
+2. **Chunking does not pay off on this corpus, so it is off by default**: Recall 0.818 → 0.802,
+   nDCG 0.749 → 0.738. The mechanism is explainable: TF-IDF similarity is driven by "does the query
+   term occur", and long documents have no dense-vector problem of topic dilution, so chunking has
+   nothing to gain — while small chunks amplify generic-word collisions (`No mass effect` recalled by
+   `mass spectrometry`). The implementation is kept complete (`CHUNK_SIZE=320` turns it on) together
+   with parent-window backfill centred on the matched sentence.
+3. **Hash vectors are half as good** (nDCG 0.448 vs 0.749). "Runs offline" and "is usable" are
+   different things: a crc32 projection has no semantics, so synonym queries miss outright. The
+   default tfidf backend is the offline-usable floor, not the ceiling.
+4. **Entity linking is globally a small negative but genuinely fixes its target failure mode.**
+   Globally, recall 0.818 → 0.827 with linking off, i.e. within noise. Restricted to the six
+   homograph-collision questions, cross-sense contamination drops 0.233 → 0.088. The price is that
+   down-weighting pushes some *correct* documents below the fusion threshold (evidence count 8 → 5),
+   so multi-document questions lose recall — "cite one fewer wrong document" traded for "recall one
+   fewer right document", deliberately.
 
-The point of this table is not "the default is best" but **every change can be falsified by metrics**:
+> Small-sample caveat: with n=56 the 95% bootstrap interval is still ±0.09 wide; differences of 0.01
+> in the table are not signal. The split report agrees: dev (44) recall 0.830 / test (12) 0.778.
+> These numbers are for **regression comparison**, not a production-accuracy claim.
 
-1. **Pruning domains still costs recall**: 0.972 wide → 0.951 narrow. Rule routing is incomplete
-   ("brain MRI demyelination" matches no domain keyword, so the report domain never gets dispatched).
-   Tool use recovers part of the gap (0.868 before tool selection, 0.951 after), but remains below
-   wide recall. Hence `WIDE_RECALL=1` by default. The specialist agents don't call an LLM, so an
-   extra route costs milliseconds while a missing route costs evidence.
-2. **Fusion decides whether multi-source evidence reaches the prompt**: Concatenating each domain's
-   Top-5 means generation sees only the first domain. Fusion dedupes by `doc_id`, re-ranks globally,
-   and drops fragments below 50% of the best — MRR goes from 0.917 to 1.000.
-3. **Scoring must use the disambiguated query**: Scoring with the rewriter's output let generic terms
-   like "systematic review" mark out-of-corpus questions as "sufficiently evidenced". Substituting
-   abbreviations with their contextual sense in place removed false grounding; the out-of-corpus
-   case (CRISPR therapy for sickle cell disease) stably returns "insufficient evidence" — locked in
-   by a unit test.
-4. **State the trade-off**: Wide recall once raised distractor leakage from 0.083 to 0.153 in
-   exchange for +0.104 recall and +0.083 MRR. Adding entity linking (default on) brought leakage
-   back to 0.083 and lifted citation precision to 0.799 and Precision to 0.786, at the cost of
-   recall 0.972 → 0.910 and MRR 1.000 → 0.958 — a deliberate trade of "one fewer wrong document
-   cited" for "one fewer right document recalled". Set `ENTITY_LINKING=0` to return to recall-first;
-   wide/narrow recall remains controlled by `WIDE_RECALL`.
+### 4.1 Generation side: does it refuse when it should, does the answer stay inside the evidence
 
-LLM-driven tool selection (on by default, `TOOL_USE_ENABLED=0` to disable) feeds tool results
-through the same reranker into the evidence chain. Measured end-to-end Precision rises 0.772→0.786
-(default) and 0.772→0.800 (narrow recall), with citation precision rising accordingly and
-distractor leakage unchanged — tool calls contribute to the answer, not just to the trace.
+Retrieval metrics only answer "were the right documents found". Where RAG actually breaks is on the
+generation side, and it breaks in two **opposite** ways:
 
-> Small-sample caveat: 12 cases (9 dev / 3 test) serve **regression comparison**, not production
-> accuracy. Default 95% bootstrap intervals: Recall [0.75, 1.0], MRR [0.667, 1.0], Precision
-> [0.456, 0.822] — wide enough that 0.910 vs 0.972 cannot be distinguished from noise. The split
-> report confirms it: dev Recall 1.000 vs test 0.667. Don't quote absolute values as precision.
+- **Failing to refuse** (false grounding): an out-of-corpus question gets a confident answer anyway.
+  A wrong answer gets caught; false grounding looks well-sourced, so a reader never notices.
+- **Overstating the evidence**: every citation is legitimate, but the conclusions are not supported
+  by them. Quote validation only proves "the quoted span comes from that document" — not "that span
+  is the same claim", and certainly not "there is no second, uncited claim".
+
+Two deterministic metric sets cover this (`src/eval/negative_set.py`, `src/eval/faithfulness.py`).
+
+**Negative set and abstention** (20 out-of-corpus questions in three difficulty tiers —
+unrelated / adjacent / edge; per-case verdicts land in `negative_cases.jsonl`):
+
+| Metric | mock | real model |
+|---|---|---|
+| Abstention rate | 1.000 | 1.000 |
+| Clean refusal rate (refused without dragging in noise) | 0.850 | 0.850 |
+| Refusal with noise evidence | 0.150 | 0.150 |
+| False-grounded cases | 0 | 0 |
+| Abstention recall / precision | 1.000 / 0.690 | 1.000 / 0.690 |
+| Over-refusal rate (in-corpus but refused) | 0.161 | 0.161 |
+
+> The two columns being identical is not a coincidence: **the refusal decision is made by the
+> evidence-sufficiency gate before the generation model runs**, and both evaluations share the same
+> retrieval backend — refusal behavior is a pipeline property, not an LLM property.
+
+Confusion matrix TP=20 (correct refusal) / FP=9 (over-refusal) / FN=0 (false grounding) /
+TN=47. All four have to be read together: false grounding drags the recall down while the precision
+may stay high, so reporting one number alone hides the most dangerous failure. Over-refusal (FP) is
+not necessarily a bug — some questions genuinely lack evidence — so the report lists them one by one
+for human review instead of scoring them as an error rate.
+
+**Claim-level faithfulness**: the answer is split into claim segments, each segment carries its own
+citation tags, and each segment is verified against the evidence it cites
+(real-model column: qwen-max full run over 56 cases, recomputed offline under the final definitions —
+reproduce with `python scripts/recompute_faithfulness.py eval_runs/20261202T101129Z`):
+
+| Metric | mock | real model |
+|---|---|---|
+| `citation_coverage` (claims that carry a source) | 1.000 | 0.864 |
+| Checkable rate (of the sourced claims) | 1.000 | 0.882 |
+| Faithfulness (checkable claims supported by their evidence) | 1.000 | 0.873 |
+| Loose variant without the numeric gate | 1.000 | 0.943 |
+| Mean term coverage / numeric fidelity | 1.000 / 1.000 | 0.925 / 0.971 |
+
+> **The mock faithfulness numbers are trivial**: the mock answer is assembled from the evidence
+> text itself, so citations and coverage always hit. 1.000 proves the evaluation pipeline works,
+> not that the system is faithful. The real-model column is the actual measurement.
+
+Five calibration details matter (implementation details and rationale live in the `src/eval/faithfulness.py`
+module docstring; each rule's behavior is pinned by a test in `tests/test_faithfulness.py`):
+
+1. **Only cross-lingually comparable content is verified.** The corpus is English abstracts and the
+   real model answers in Chinese; whole-token coverage sits around 0.1 on real-model answers — it
+   measures the language gap, not hallucination. So only numbers and Latin-script entities
+   (L858R / osimertinib / OS) are verified; Chinese content words are excluded from the denominator
+   and counted separately as "not surface-verifiable".
+2. **Numbers get their own hard gate.** "38.6" and "88.8" differ by 0.2 in token coverage, but the
+   number *is* the claim in medical QA. The only tolerated error is the evidence value rounded to
+   the claim's own precision (38.6 → 39 hits, 38.6 → 88.8 does not).
+3. **Acronyms and layout noise are not evidence.** All-caps abbreviations (NMOSD / DMT / OS) stay
+   out of the coverage ratio — the evidence spelling out a term while the answer abbreviates it is
+   the norm, not a mismatch. List indexes ("1)"), evidence levels ("level 1") and numbers inside a
+   negation scope ("95% CI not provided") are stripped before the numeric gate.
+4. **Split sentences even when the Chinese full stop has no trailing space.** 53 of 56 real answers
+   are fused runs like "……[NCT04925583]。因此……". Without splitting, several claims collapse into one
+   segment — and if the fused segment mentions "not provided" once, the *whole segment* (real claims
+   included) gets exempted from the numeric gate as a gap statement. Full-width sentence-end
+   punctuation never appears inside decimals, so it splits unconditionally; the ASCII period must
+   require trailing whitespace, or "38.6" gets cut in half.
+5. **Gap statements belong in no denominator.** "The evidence does not provide 95% CI" honestly
+   reports the evidence boundary — it is not a conclusion drawn from evidence, and no citation can
+   be attached to what evidence lacks. 47% of the 109 unsourced segments in the real run were such
+   statements; without this classification, honesty is punished by `citation_coverage`.
+
+> None of these rules were guessed: they were found by running the metric against real model
+> outputs claim by claim — every rule has a test in `tests/test_faithfulness.py` that pins its
+> behavior, with the real-output pattern that triggered it documented in the test and module
+> docstring. And when the definition changes you don't have to re-run the
+> model: per-case details store the answer and the evidence text, so
+> `python scripts/recompute_faithfulness.py` recomputes offline.
+> The real-model column above is that offline product. The definition fix took three steps:
+> fused-sentence era (citation_coverage 0.852) → sentence split only (0.791) →
+> plus gap-statement exemption (0.864). Checkable rate moved 0.676 → 0.882 in lockstep, while
+> faithfulness itself stayed at 0.873 across all three — it is robust to segmentation and
+> denominator choices, which is exactly why it must be reported alongside the other two.
 
 ## 5. Code Layout
 
@@ -165,12 +240,14 @@ src/
 │  ├─ prompts.py      centralized prompts for iteration and evaluation
 │  └─ tool_params.py  tool argument extraction: query ∩ corpus vocabulary, no hardcoded domain nouns
 ├─ rag/
-│  ├─ retriever.py    BM25 + vector + KG recall, fused with RRF
+│  ├─ retriever.py    BM25 + vector + KG recall, fused with RRF; parent-document table + window backfill
 │  ├─ reranker.py     IDF-weighted cosine scoring (cross-encoder placeholder) + fusion + evidence window
+│  ├─ chunking.py     sentence-boundary chunking + parent-child retrieval (off by default, see §4)
 │  ├─ embedding.py    pluggable embeddings: hash / tfidf / api (real model)
 │  └─ vector_store.py Qdrant local HNSW + numpy fallback behind one interface
 ├─ tools/biomedical.py  single ToolSpec registry: Pydantic validation, async, error bifurcation, MCP schema
-├─ eval/               golden set, retrieval/generation metrics, runner (bootstrap CI, per-case jsonl)
+├─ eval/               golden set (56 graded cases), retrieval/generation metrics (nDCG), negative set,
+│                     claim-level faithfulness, runner (bootstrap CI, per-case jsonl)
 ├─ deps.py             lazy dependency container (import does not build an index)
 ├─ state.py            shared state and reducers (dedup-accumulate / additive metering)
 └─ llm.py              real/Mock dual mode, tiered routing, exponential backoff, real token accounting
@@ -235,7 +312,7 @@ offline demo is unaffected. Configuration keys are in `.env.example`.
 | Concurrency and timeouts | `MAX_CONCURRENCY` / `REQUEST_TIMEOUT_S` | Web-layer `Semaphore` + `wait_for` prevent many requests from saturating retrieval threads |
 | Observability | On by default | `X-Request-ID` spans headers and body; `/api/metrics` reports request counts, errors, P50/P95/P99, cache hit rate |
 | Answer cache | `ANSWER_CACHE_TTL_S` | Key includes corpus digest, embedding/retrieval config, and model tier — a config change can't serve a stale answer |
-| Entity linking | `ENTITY_LINKING=1` | `eGFR` (kidney function) and `EGFR` (gene) are homographs; the alternate sense is down-weighted, not hard-deleted; end-to-end leakage 0.153 → 0.083 |
+| Entity linking | `ENTITY_LINKING=1` | `eGFR` (kidney function) and `EGFR` (gene) are homographs; the alternate sense is down-weighted, not hard-deleted. Globally it is a small negative (recall 0.818 → 0.827 with it off), but on the homograph-collision subset cross-sense contamination drops 0.233 → 0.088 |
 | External re-ranking | `RERANKER_API_URL` | Batched POST `{query, texts}` → `{scores}` to a real cross-encoder (single `{query, text}` endpoints still supported); failures trip a circuit breaker and fall back to built-in scoring |
 | Streaming endpoint | On by default | `POST /api/ask/stream` (SSE); currently one frame per completed pipeline — token-level requires changes to the generate node |
 | Feedback loop | `FEEDBACK_ENABLED=1` | `/api/feedback` + `/api/feedback/summary`, transactional SQLite writes, **question hashes only, never raw text** |
@@ -264,7 +341,7 @@ curl -s localhost:8765/api/ask/resume -H 'Content-Type: application/json' \
 Resuming a finished thread returns 409 (it never silently re-runs and charges twice); an unknown
 `decision` returns 422.
 
-Measured: `python -m unittest discover -s tests -t .` passes 76 tests; `python eval.py` and
+Measured: `python -m unittest discover -s tests -t .` passes 160 tests; `python eval.py` and
 `python eval.py --full` show no metric regression.
 
 Still demo-scope and not claimed as done: real corpus and version filtering, token-level streaming,
@@ -286,17 +363,30 @@ state (evidence tagged with branch/tag, Critic filtering cross-version evidence)
 
 ## 9. Known Limitations
 
-- Only 15 documents, so retrieval metrics are optimistic; `retrieve_top_k=50` is near-full recall
+- Only 27 documents (incl. 2 long guidelines), so retrieval metrics are optimistic; `retrieve_top_k=50`
+  exceeds the corpus size, i.e. candidate filtering does nothing and the re-ranker sees everything
 - TF-IDF has no semantics; synonym queries with different wording won't be recalled — switch to `EMBEDDING_BACKEND=api`
 - The Critic uses rules, not an LLM judge; complex conflicting evidence is judged imprecisely
 - In Mock mode the orchestrator and rewriter are rule engines covering only the sample phrasings
 - Streaming emits one frame per completed pipeline, not token-level; the concurrency cap is a
   process-local `Semaphore` with no sharing across workers; the result cache is a process-local TTL
-- Entity linking down-weights homograph collisions (leakage 0.153 → 0.083) but is still rule-based,
-  not UMLS entity linking; `eGFR` (kidney function) and `EGFR` (gene) can still mis-recall in more
-  complex contexts
+- Entity linking down-weights homograph collisions (cross-sense contamination 0.233 → 0.088 on that
+  subset) but is still rule-based, not UMLS entity linking; `eGFR` (kidney function) and `EGFR`
+  (gene) can still mis-recall in more complex contexts
 - The re-ranker is an IDF-weighted cosine approximation, not a real cross-encoder; semantic
   paraphrase queries still need `EMBEDDING_BACKEND=api`
+- Claim-level faithfulness only verifies **cross-lingually comparable** content (numbers,
+  Latin-script entities). The semantic part of a Chinese claim ("this drug prolongs survival",
+  no number and no English term) cannot be surface-verified and is counted as "not verifiable"
+  rather than scored; covering it needs an NLI model or an LLM judge, deliberately not done here
+  because it is not reproducible
+- The numeric gate is strict about **derived** numbers: if the model derives "14% risk reduction"
+  from HR 0.86, the derived value is not in the evidence and the claim is judged unsupported.
+  The bias is toward "strict"; the report also gives the loose variant without the numeric gate,
+  and the gap between them is the gate's sensitivity
+- The negative set is 20 hand-written cases in three difficulty tiers; their distribution differs
+  from real user questions, so an abstention rate of 1.000 means "no false grounding on these 20
+  cases", not a system-wide abstention ability
 - The HITL pause lives in the checkpointer: with `CHECKPOINTER=memory` (default) it is lost on
   restart and not shared across workers — production needs `sqlite`/Redis for reviews to survive
 - With `HITL_ENABLED=1` the answer cache is neither read nor written (a cache hit would skip the
@@ -311,9 +401,20 @@ state (evidence tagged with branch/tag, Critic filtering cross-version evidence)
    can't be expressed as a prompt chain.
 3. **Recall and scoring must be separated**: This is the root cause of "false grounding" —
    rewriting widens recall while simultaneously corrupting relevance judgment.
-4. **Metrics must be able to falsify your choices**: The four rows in §4 are ablations toggling one
-   variable on the same golden set; the default is a measured trade-off, not a hunch, and both the
-   leakage gain and recall loss from entity linking are stated.
+4. **Metrics must be able to falsify your choices**: Each row in §4 toggles one variable on the
+   same golden set; the default is a measured trade-off, not a hunch. **Five** assumptions have been
+   overturned by metrics and written back honestly: chunking off by default, entity linking's gain
+   narrowed to the collision subset, parent backfill changed from "truncate the head" to "centre on
+   the matched sentence", "token coverage can measure faithfulness" (it actually measures the
+   language gap), and "a citation passing quote validation means the answer is faithful" (a valid
+   citation does not prove the conclusion is supported).
+
+   And the metric itself was calibrated against real outputs: running it claim by claim over real
+   model answers exposed four classes of *false* positives — list indexes read as numbers, acronym
+   spelling differences read as term mismatches, negated numbers read as numeric hallucinations —
+   all four fixed before the metric was trusted (each fix pinned by a test in
+   `tests/test_faithfulness.py`).
+   **A metric has a calibration process too, and it has to be written down.**
 5. **Label the gaps honestly**: Saying which parts are simulated and which aren't implemented (AST
    chunking, version dimension) is more credible than claiming everything works.
 

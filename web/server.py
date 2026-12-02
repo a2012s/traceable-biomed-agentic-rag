@@ -33,6 +33,7 @@ from src.agents.graph import resume as resume_graph
 from src.agents.graph import run as run_graph
 from src.cache import normalize_question
 from src.config import get_settings
+from src.eval.faithfulness import faithfulness
 from src.feedback import get_store
 from src.observability import metrics
 
@@ -127,6 +128,29 @@ async def _execute_resume(thread_id: str, decision: str, note: str) -> dict:
         )
 
 
+def _faithfulness_payload(state: dict) -> dict:
+    """逐句忠实度：结论段挂没挂出处、挂了的能不能被证据撑住。
+
+    与批量评测共用 `src/eval/faithfulness.py` 的同一套实现——演示页看到的数字
+    和 `eval.py --full` 算出来的必须是同一个口径，两套口径互相印证不了。
+    """
+    contexts = {
+        e.get("doc_id", ""): " ".join(
+            filter(None, [e.get("title", ""), e.get("parent_text") or e.get("snippet") or ""])
+        )
+        for e in state.get("evidences", [])
+    }
+    m = faithfulness(state.get("answer", ""), contexts)
+    return {
+        "n_segments": m.n_segments,
+        "n_cited": m.n_cited,
+        "n_checkable": m.n_checkable,
+        "n_supported": m.n_supported,
+        "faithfulness": round(m.faithfulness, 3),
+        "unsupported": m.unsupported[:3],
+    }
+
+
 def _payload(state: dict, request_id: str, latency_ms: float) -> dict:
     return {
         "request_id": request_id,
@@ -134,6 +158,14 @@ def _payload(state: dict, request_id: str, latency_ms: float) -> dict:
         "answer": state.get("answer", ""),
         "final": state.get("final", ""),
         "citations": state.get("citations", []),
+        # 引用核验：声称数 vs 通过 quote 子串校验的数量。
+        # 前端据此显示"4/5 条引用可在原文中定位"，比只给 ID 列表诚实得多。
+        "citation_claims": state.get("citation_claims", 0),
+        "citations_verified": state.get("citations_verified", []),
+        "citations_unverified": state.get("citations_unverified", []),
+        # 逐句忠实度：答案里的结论有没有超出证据。引用全对不等于结论被支撑，
+        # 这两个口径必须分开报。
+        "faithfulness": _faithfulness_payload(state),
         "evidences": state.get("evidences", []),
         "traces": state.get("traces", []),
         "plan": state.get("plan", ""),

@@ -81,12 +81,59 @@ class CrossEncoderReranker:
         self._external_disabled_until = time.time() + max(0.0, cooldown)
         logger.warning("外部 reranker 熔断 %.1fs，期间降级内置打分", cooldown)
 
+    def _build_rerank_request(self, query: str, texts: list[str]) -> dict:
+        """按协议拼请求体。
+
+        三种协议的差别只在字段名与嵌套层级，语义完全一致（query + 候选文档 → 分数）。
+        硬编码一种等于把使用者锁死在某个供应商：换端点就要改源码，那就不叫"可插拔"了。
+        """
+        protocol = (get_settings().reranker_protocol or "generic").lower()
+        model = get_settings().reranker_model
+        if protocol == "siliconflow":
+            return {"model": model, "query": query, "documents": texts, "top_n": len(texts)}
+        if protocol == "dashscope":
+            return {
+                "model": model,
+                "input": {"query": query, "documents": texts},
+                "parameters": {"return_documents": False},
+            }
+        return {"query": query, "texts": texts}
+
+    @staticmethod
+    def _parse_rerank_response(body: dict, expected: int) -> list[float]:
+        """从三种响应结构里取出与输入同序的分数列表。
+
+        siliconflow / dashscope 返回的是 {results: [{index, relevance_score}]}，
+        且顺序按分数降序，**与输入顺序不一致**——直接按列表位置取分会把分数
+        安到错误的文档上，重排结果看起来"合理"但完全错位，是最难发现的一类 bug。
+        所以必须按 index 回填。
+        """
+        if isinstance(body.get("scores"), list):
+            scores = body["scores"]
+        elif "score" in body and expected == 1:
+            scores = [body["score"]]
+        else:
+            results = body.get("results")
+            if results is None:
+                results = (body.get("output") or {}).get("results")
+            if not isinstance(results, list):
+                raise ValueError(f"无法识别的重排响应结构: {str(body)[:200]}")
+            scores = [None] * expected
+            for pos, item in enumerate(results):
+                idx = item.get("index", pos)
+                if 0 <= idx < expected:
+                    scores[idx] = item.get("relevance_score", item.get("score"))
+        if not isinstance(scores, list) or len(scores) != expected:
+            raise ValueError(f"返回的 scores 数量与输入不符: {str(body)[:200]}")
+        if any(s is None for s in scores):
+            raise ValueError(f"返回的 scores 有空项: {str(body)[:200]}")
+        return [float(s) for s in scores]
+
     def _external_scores(self, query: str, texts: list[str]) -> list[float] | None:
-        """可选外部 cross-encoder，批量接口：POST {query, texts} -> {scores: [...]}。
+        """可选外部 cross-encoder，批量接口。
 
         批量的原因很实际：逐条发 50 个请求、每个 timeout 3s，最坏 150s，
         必然超过单请求预算。一次批量把最坏情况压到 3s。
-        单条端点（{query, text} -> {score}）仍兼容：texts 长度为 1 时回退。
         """
         settings = get_settings()
         if not settings.reranker_api_url or not self._external_available() or not texts:
@@ -94,7 +141,7 @@ class CrossEncoderReranker:
         pending = [(t, self._external_cache.get((query, t))) for t in texts]
         missing = [t for t, cached in pending if cached is None]
         if missing:
-            payload = {"query": query, "texts": missing}
+            payload = self._build_rerank_request(query, missing)
             headers = {"Content-Type": "application/json"}
             if settings.reranker_api_key:
                 headers["Authorization"] = f"Bearer {settings.reranker_api_key}"
@@ -107,13 +154,9 @@ class CrossEncoderReranker:
                 )
                 with urllib.request.urlopen(req, timeout=settings.reranker_timeout_s) as resp:
                     body = json.loads(resp.read().decode("utf-8"))
-                scores = body.get("scores")
-                if scores is None and "score" in body and len(missing) == 1:
-                    scores = [body["score"]]
-                if not isinstance(scores, list) or len(scores) != len(missing):
-                    raise ValueError(f"返回的 scores 数量与输入不符: {body}")
+                scores = self._parse_rerank_response(body, len(missing))
                 for text, score in zip(missing, scores, strict=True):
-                    self._cache_put(self._external_cache, (query, text), float(score))
+                    self._cache_put(self._external_cache, (query, text), score)
             except Exception as exc:  # noqa: BLE001 - 外部服务降级是刻意设计
                 logger.warning("外部 reranker 不可用(%s)，降级内置打分", exc)
                 self._trip_breaker()
@@ -198,7 +241,15 @@ class CrossEncoderReranker:
         scored = [(s, d) for s, d in scored if s > 0]  # 零相关直接丢弃
         scored.sort(key=lambda x: x[0], reverse=True)
         out: list[Evidence] = []
-        for score, doc in scored[: self.top_k]:
+        seen_parents: set[str] = set()
+        for score, doc in scored:
+            # 父文档级去重：切分后同一篇长文档会有多个 chunk 同时进入前列，
+            # 若不去重，top-5 可能全是同一篇文档的 5 个片段——等于只召回 1 篇。
+            # 保留该文档得分最高的那块即可，上下文由 fuse 节点回填父文档来补。
+            parent = doc.parent_id or doc.doc_id
+            if parent in seen_parents:
+                continue
+            seen_parents.add(parent)
             out.append(
                 Evidence(
                     doc_id=doc.doc_id,
@@ -209,8 +260,13 @@ class CrossEncoderReranker:
                     study_type=doc.study_type,
                     evidence_level=doc.evidence_level,
                     score=round(score, 4),
+                    chunk_id=doc.doc_id,
+                    parent_id=parent,
+                    parent_text="",
                 )
             )
+            if len(out) >= self.top_k:
+                break
         return out
 
     def fuse(
@@ -240,6 +296,21 @@ class CrossEncoderReranker:
         min_keep = s.fuse_min_keep if min_keep is None else min_keep
 
         ordered = sorted(evidences, key=lambda e: float(e.get("score", 0.0)), reverse=True)
+
+        # 父文档级去重：同一篇长文档的多个 chunk 会同时命中，若全留下，
+        # 一篇文档的 5 个片段就能占满证据窗口，把其他数据源的证据挤出去
+        # （Critic 的「独立数据源 ≥2」也会因此失真）。只保留该文档得分最高的一块，
+        # 上下文由 fuse 节点回填父文档来补，不靠多留块来补。
+        deduped: list[Evidence] = []
+        seen_parents: set[str] = set()
+        for item in ordered:
+            parent = str(item.get("parent_id") or item.get("doc_id", ""))
+            if parent in seen_parents:
+                continue
+            seen_parents.add(parent)
+            deduped.append(item)
+        ordered = deduped
+
         floor = float(ordered[0].get("score", 0.0)) * margin
         above = [e for e in ordered if float(e.get("score", 0.0)) >= floor]
         keep = max(min_keep, len(above))

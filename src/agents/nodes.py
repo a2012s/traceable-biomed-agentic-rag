@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from collections.abc import Callable
 
@@ -28,6 +29,7 @@ from .prompts import (
 )
 
 settings = get_settings()
+logger = logging.getLogger(__name__)
 trace_logger = logging.getLogger(TRACE_LOGGER)
 
 # 单一来源：编排器白名单与图节点注册共用，避免两处各写一份名单
@@ -326,6 +328,18 @@ async def fuse(state: AgentState) -> dict:
         )
         candidates = [*candidates, *tool_evidence]
     fused = get_reranker().fuse(candidates, top_k=get_settings().evidence_top_k)
+    # 父子检索的第二步：命中的是 300 字的小块，但生成需要上下文。
+    # 这里回填**围绕命中句的父文档窗口**（不是父文档开头——长指南的开头永远是目录段）。
+    # 注意：snippet 保留原样不动 —— 它是"为什么召回这块"的可解释依据，
+    # 而 parent_text 是"读这块周围写了什么"的上下文，两者用途不同不能互相覆盖。
+    retriever = get_retriever()
+    limit = get_settings().parent_context_chars
+    for item in fused:
+        parent_id = item.get("parent_id") or item.get("doc_id", "")
+        if parent_id:
+            item["parent_text"] = retriever.parent_context(
+                parent_id, item.get("snippet", ""), limit
+            )
     # 记录本轮新增了多少条上一轮没有的证据：一条都没有说明这条查询已经检索枯竭，
     # 再反思一轮只是把同样的检索和生成成本再付一遍。
     prev_ids = set(state.get("fused_ids") or [])
@@ -463,10 +477,79 @@ async def refuse(state: AgentState) -> dict:
     return {
         "answer": answer,
         "citations": [],
+        "citation_claims": 0,
+        "citations_verified": [],
+        "citations_unverified": [],
         "final": f"{answer}\n\n证据来源：未引用",
         "traces": [entry],
         "token_usage": {"generate": 0},
     }
+
+
+_WS_RE = re.compile(r"\s+")
+
+
+def normalize_for_match(text: str) -> str:
+    """归一化后再做子串比对：空白折叠 + 小写。
+
+    不做标点剥离：模型若把 "HR 0.69" 改写成 "HR 0.69," 仍应算命中，
+    但若把数字改了就必须判定为不匹配——保留标点会让校验更严格而不是更宽松。
+    """
+    return _WS_RE.sub(" ", text or "").strip().lower()
+
+
+def evidence_context(item: Evidence) -> str:
+    """引用校验与生成共用的"证据原文"。
+
+    两者必须用同一份文本，否则会出现"模型照抄了上下文却被判为编造"，
+    或者反过来"quote 只在 snippet 里成立、在父文档里根本不连续"。
+    """
+    return item.get("parent_text") or item.get("snippet") or ""
+
+
+def verify_citations(
+    raw_citations: list, prompt_evidences: list[Evidence]
+) -> tuple[list[str], list[str], int]:
+    """校验引用：doc_id 必须在证据集内，且 quote 必须是该证据原文的子串。
+
+    为什么不能只校验 doc_id：模型完全可以引用一篇真实存在、但内容与结论无关的
+    文档。ID 校验只证明"这篇文档在证据里"，不证明"这句话出自这篇文档"。
+    加上 quote 子串校验，才把"引用存在"升级为"引用可核验"。
+
+    返回 (通过校验的 doc_id 列表, 未通过的说明, 模型声称的**唯一**引用数)。
+
+    声称数按唯一 doc_id 计，不按出现次数：模型会在正文里对同一篇文档反复标注
+    [PMID:x]，按次数算会把支持率压到 4/14 这种失真值——看起来像大面积编造，
+    实际是同一篇文档被引用了 10 次且全部通过校验。
+    """
+    by_id = {e["doc_id"]: e for e in prompt_evidences}
+    verified: list[str] = []
+    rejected: list[str] = []
+    claimed: list[str] = []
+    for item in raw_citations or []:
+        if isinstance(item, dict):
+            doc_id = str(item.get("doc_id", "")).strip()
+            quote = str(item.get("quote", "")).strip()
+        else:  # 兼容旧格式：纯 ID 字符串
+            doc_id, quote = str(item).strip(), ""
+        if doc_id and doc_id not in claimed:
+            claimed.append(doc_id)
+        if doc_id not in by_id:
+            if f"{doc_id or '(空)'}: 不在证据集内" not in rejected:
+                rejected.append(f"{doc_id or '(空)'}: 不在证据集内")
+            continue
+        if len(quote) < 8:
+            if f"{doc_id}: 缺少可核验的原文引用" not in rejected:
+                rejected.append(f"{doc_id}: 缺少可核验的原文引用")
+            continue
+        haystack = normalize_for_match(evidence_context(by_id[doc_id]))
+        if normalize_for_match(quote) not in haystack:
+            if f"{doc_id}: quote 与证据原文不匹配" not in rejected:
+                rejected.append(f"{doc_id}: quote 与证据原文不匹配")
+            continue
+        if doc_id not in verified:
+            verified.append(doc_id)
+    return verified, rejected, len(claimed)
 
 
 async def generate(state: AgentState) -> dict:
@@ -477,45 +560,88 @@ async def generate(state: AgentState) -> dict:
     # 猜中第 9 条 doc_id 时也能通过校验——证据标签格式很规整，容易被模式化生成。
     top_n = max(1, get_settings().evidence_top_k)
     prompt_evidences = evidences[:top_n]
+    # 送进 prompt 的是父文档上下文（有则用），不是 300 字的小块：
+    # 只给块会让模型看不到"该剂量""上述试验"的指代对象，答出半截话。
     blocks = "\n".join(
-        f"[{e['doc_id']}] ({e['source']}, level {e['evidence_level']}) {e['title']}: {e['snippet']}"
+        f"[{e['doc_id']}] ({e['source']}, level {e['evidence_level']}) {e['title']}: "
+        f"{evidence_context(e)}"
         for e in prompt_evidences
     )
     caveat = "" if state.get("grounded") else "\n注意：当前证据不足，以下结论仅供参考。"
     user = f"问题：{state['question']}\n\n证据：\n{blocks}{caveat}"
-    valid_ids = {e["doc_id"] for e in prompt_evidences}
     citation_limit = min(4, len(prompt_evidences))
     if llm.is_mock:
-        # Mock 模式：直接用可追溯的拼装答案，保证引用真实存在
+        # Mock 模式：用可追溯的拼装答案，quote 直接取自证据原文，天然可通过校验
         answer = _fallback_answer(state, prompt_evidences)
-        citations = [e["doc_id"] for e in prompt_evidences[:citation_limit]]
+        verified = [e["doc_id"] for e in prompt_evidences[:citation_limit]]
+        rejected: list[str] = []
+        claims = len(verified)
         answer_tokens = 0  # 本地拼装，不调用 LLM
     else:
         result, raw = await asyncio.to_thread(
             llm.json_invoke, ANSWER_SYSTEM, user, tier="strong", return_meta=True
         )
-        # 真实 LLM 返回引用后校验合法性，防幻觉引用
-        citations = [c for c in result.get("citations", []) if c in valid_ids][:citation_limit]
+        verified, rejected, claims = verify_citations(
+            result.get("citations", []), prompt_evidences
+        )
+        verified = verified[:citation_limit]
         answer = result.get("answer") or _fallback_answer(state, prompt_evidences)
         answer_tokens = raw.tokens
-    final = f"{answer}\n\n证据来源：{', '.join(citations) if citations else '未找到可引用证据'}"
-    entry = _trace("generate", "answer", f"生成 {len(answer)} 字，有效引用 {len(citations)} 条", start, answer_tokens)
+    if rejected:
+        logger.debug("引用未通过校验: %s", rejected)
+    final = f"{answer}\n\n证据来源：{', '.join(verified) if verified else '未找到可核验的引用'}"
+    entry = _trace(
+        "generate", "answer",
+        f"生成 {len(answer)} 字，可核验引用 {len(verified)}/{claims} 条"
+        + (f"，剔除 {len(rejected)} 条" if rejected else ""),
+        start, answer_tokens,
+    )
     _verbose(entry)
     return {
         "answer": answer,
-        "citations": citations,
+        "citations": verified,
+        "citation_claims": claims,
+        "citations_verified": verified,
+        "citations_unverified": rejected,
         "final": final,
         "traces": [entry],
         "token_usage": {"generate": answer_tokens},
     }
 
 
+def _truncate_excerpt(text: str, limit: int = 300) -> str:
+    """按句边界截断，避免把数字拦腰切断。
+
+    硬切会把 "38.6 months" 变成 "38.6 month"、把 "3.6%" 变成 "3"——
+    数字一断，逐句忠实度的数字闸就会报"数值对不上"。那是截断造出来的假幻觉，
+    不是模型的问题，评测里必须把它消掉，否则测的是截断器不是模型。
+    """
+    if len(text) <= limit:
+        return text
+    cut = text[:limit]
+    boundary = max(cut.rfind(". "), cut.rfind("。"), cut.rfind("; "))
+    if boundary >= limit // 4:
+        return cut[: boundary + 1].strip()
+    # 没有可用的句边界：切口若落在数字中间，把这个残缺的数字整个去掉。
+    tail = re.search(r"\d[\d.,]*$", cut)
+    if tail is not None and tail.end() == len(cut):
+        following = text[limit : limit + 1]
+        if following.isdigit() or following in ".,":
+            return cut[: tail.start()].rstrip()
+    return cut.rstrip()
+
+
 def _fallback_answer(state: AgentState, evidences: list[Evidence]) -> str:
-    """Mock 模式下拼装可追溯回答，行为与真实模型一致：只引用检索到的证据。"""
+    """Mock 模式下拼装可追溯回答，行为与真实模型一致：只引用检索到的证据。
+
+    每条证据只截 300 字展示：父窗口是给模型读的上下文（700 字），
+    直接全量拼进答案会让 mock 回答变成一篇长文，在 Web 演示里反而看不清结构。
+    """
     top = evidences[:4]
     if not top:
         return "未检索到相关证据，无法给出有依据的回答。"
     lines = [f"针对「{state['question']}」，检索到以下关键证据："]
     for i, e in enumerate(top, 1):
-        lines.append(f"{i}. [{e['doc_id']}] {e['title']}：{e['snippet']}")
+        excerpt = _truncate_excerpt(evidence_context(e), 300)
+        lines.append(f"{i}. [{e['doc_id']}] {e['title']}：{excerpt}")
     return "\n".join(lines)

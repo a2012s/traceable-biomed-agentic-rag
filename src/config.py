@@ -41,6 +41,25 @@ class Settings(BaseSettings):
     retrieve_top_k: int = 50
     # 送入重排的候选上限：Top-50 与 Top-20 重排延迟差数倍，接入真 cross-encoder 后尤其明显
     rerank_candidates: int = 20
+    # ---- 切分与父子检索 ----
+    # 检索单元大小（字符）。0 = 不切分，整篇文档当一个单元（默认）。
+    #
+    # 为什么默认 0：本语料实测切分对检索是"噪声级持平、排序略降"
+    # （56 条金标：recall 0.818→0.824，nDCG 0.749→0.739，mrr 0.797→0.785），
+    # 而且小块会放大通用词碰撞——"No mass effect" 这段影像报告会被
+    # "mass spectrometry" 召回到前 5，把质谱问题误判成证据充分。
+    # 机制上可解释：TF-IDF 的相似度由"查询词是否出现"决定，长文档不存在
+    # 稠密向量那种"主题被平均稀释"的问题，切分自然没有收益可拿。
+    # 换成 EMBEDDING_BACKEND=api（稠密向量）后应重测，那时切分通常显著为正。
+    # 保留实现 + 开关，是为了让这条结论随时可被复现和推翻。
+    chunk_size: int = 0
+    # 相邻块的重叠字符数：防止答案正好落在切缝上，两边都召不回来
+    chunk_overlap: int = 60
+    # 小于该长度的尾块并回上一块，避免多出一个低信息量单元
+    chunk_min_size: int = 80
+    # 命中 chunk 后回填父文档送给生成节点的上下文上限（字符）。
+    # 太小等于没回填，太大则稀释注意力并推高 token 成本。
+    parent_context_chars: int = 700
     # 跨域融合后送入生成节点的证据条数：太少丢多源证据，太多稀释注意力
     evidence_top_k: int = 8
     # 融合截断：保留最佳分数的 fuse_margin 倍以上，但至少留 fuse_min_keep 条。
@@ -73,6 +92,13 @@ class Settings(BaseSettings):
     # 外部 cross-encoder 重排端点；留空则用内置 IDF 加权余弦
     reranker_api_url: str = ""
     reranker_api_key: str = ""
+    # 外部重排的批量协议：generic | siliconflow | dashscope
+    # generic:     POST {query, texts} -> {scores}
+    # siliconflow: POST {model, query, documents, top_n} -> {results:[{index, relevance_score}]}
+    # dashscope:   POST {model, input:{query, documents}} -> {output:{results:[...]}}
+    # 三家请求体结构不同，硬编码一种就等于把用户锁死在某个供应商。
+    reranker_protocol: str = "generic"
+    reranker_model: str = ""
     # 单次外部重排请求超时（秒）与熔断冷却（秒）
     reranker_timeout_s: float = 3.0
     reranker_breaker_cooldown_s: float = 60.0

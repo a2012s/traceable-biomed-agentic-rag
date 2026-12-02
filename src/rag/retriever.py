@@ -9,47 +9,86 @@ RRF 用倒数排名融合，无需归一化不同检索器的分数，是工业�
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from rank_bm25 import BM25Okapi
 
 from ..config import get_settings
 from ..data.corpus import Document, build_index
 from ..utils.text import content_tokens, tokenize
+from .chunking import chunk_documents
 from .embedding import build_embedding
 from .vector_store import build_store
 
 
 @dataclass
 class HybridRetriever:
-    docs: list[Document]
+    docs: list[Document]              # 检索单元：可能是 chunk，也可能是整篇（短文档）
     bm25: object = None
     store: object = None
     embedder: object = None
     rrf_k: int = 0          # 0 表示取 settings.rrf_k
     _id_to_idx: dict[str, int] | None = None
+    # 父文档表：chunk 命中后回填完整上下文用。不参与检索，只做查表。
+    parents: dict[str, Document] = field(default_factory=dict)
 
     @classmethod
     def from_corpus(cls) -> "HybridRetriever":
-        docs = build_index()
-        bm25 = BM25Okapi([tokenize(d.title + " " + d.text) for d in docs])
+        source_docs = build_index()
+        s = get_settings()
+        # 切分只影响"检索单元"，父文档表始终保留原文，供生成阶段回填上下文
+        units = (
+            chunk_documents(source_docs, s.chunk_size, s.chunk_overlap, s.chunk_min_size)
+            if s.chunk_size > 0
+            else list(source_docs)
+        )
+        bm25 = BM25Okapi([tokenize(d.title + " " + d.text) for d in units])
 
         # 真实向量库接入：embedding 与 store 后端均由配置决定
-        embedder = build_embedding([d.title + " " + d.text for d in docs])
-        vectors = embedder.encode([d.title + " " + d.text for d in docs])
+        embedder = build_embedding([d.title + " " + d.text for d in units])
+        vectors = embedder.encode([d.title + " " + d.text for d in units])
         store = build_store(dim=embedder.dim)
         store.upsert(
-            ids=[d.doc_id for d in docs],
+            ids=[d.doc_id for d in units],
             vectors=vectors,
-            payloads=[d.as_dict() for d in docs],
+            payloads=[d.as_dict() for d in units],
         )
         retriever = cls(
-            docs=docs, bm25=bm25, store=store, embedder=embedder,
-            rrf_k=get_settings().rrf_k,
+            docs=units, bm25=bm25, store=store, embedder=embedder,
+            rrf_k=s.rrf_k, parents={d.doc_id: d for d in source_docs},
         )
         # doc_id -> 下标只随语料变化，放进构造期；每次查询重建是 O(N) 纯浪费
-        retriever._id_to_idx = {d.doc_id: i for i, d in enumerate(docs)}
+        retriever._id_to_idx = {d.doc_id: i for i, d in enumerate(units)}
         return retriever
+
+    def parent_text(self, parent_id: str) -> str:
+        """取父文档原文；短文档（未切分）自身就是父文档。"""
+        parent = self.parents.get(parent_id)
+        return parent.text if parent else ""
+
+    def parent_context(self, parent_id: str, anchor: str = "", limit: int = 700) -> str:
+        """取父文档中**围绕命中片段**的窗口，而不是父文档开头。
+
+        这个区别很关键：一篇 4500 字的指南，开头永远是「Scope and definitions」。
+        如果简单截前 700 字，问「ARNI 的推荐等级」时送给模型的会是目录段，
+        等于回填了 700 字噪声。正确做法是先在父文档里定位命中句，再向两侧取窗口。
+        """
+        text = self.parent_text(parent_id)
+        if not text or limit <= 0 or len(text) <= limit:
+            return text
+        # 锚点可能因切分时的空白归一化而与原文不完全一致，逐级缩短重试，
+        # 全失败才退回开头（此时说明锚点与父文档对不上，属异常路径）。
+        pos = -1
+        for anchor_try in (anchor, anchor[:80], anchor[:40], anchor[:20]):
+            if anchor_try:
+                pos = text.find(anchor_try)
+                if pos >= 0:
+                    break
+        if pos < 0:
+            return text[:limit]
+        # 命中句尽量居中：前留 1/3、后留 2/3（答案常跟在论据句之后）
+        start = max(0, pos - limit // 3)
+        return text[start : start + limit]
 
     def _bm25_search(self, query: str, top_k: int) -> list[int]:
         scores = self.bm25.get_scores(tokenize(query))
@@ -120,4 +159,6 @@ class HybridRetriever:
             "embedding_dim": self.embedder.dim,
             "vector_store": self.store.name,
             "indexed": self.store.count(),
+            # documents 是父文档数，indexed 是检索单元数；两者不等说明切分生效了
+            "documents": len(self.parents),
         }

@@ -33,9 +33,10 @@ class TestToolValidation(unittest.TestCase):
 
 class TestMetrics(unittest.TestCase):
     def setUp(self):
+        # A 是必需（grade 2），B 只是佐证（grade 1）
         self.case = GoldenCase(
             question="q",
-            relevant=frozenset({"A", "B"}),
+            grades={"A": 2, "B": 1},
             distractors=frozenset({"X"}),
         )
 
@@ -44,6 +45,27 @@ class TestMetrics(unittest.TestCase):
         self.assertAlmostEqual(m.recall, 1.0)
         self.assertAlmostEqual(m.mrr, 1.0 / 2)  # 第一条相关 B 在 rank2
         self.assertAlmostEqual(m.precision, 2 / 3)
+
+    def test_ndcg_rewards_putting_essential_evidence_first(self):
+        """nDCG 存在的意义：二值指标下两种排法 Recall 都是 1，nDCG 必须能区分。"""
+        good = retrieval_metrics(["A", "B", "X"], self.case, k=3)
+        bad = retrieval_metrics(["B", "X", "A"], self.case, k=3)
+        self.assertAlmostEqual(good.recall, bad.recall)
+        self.assertGreater(good.ndcg, bad.ndcg)
+        self.assertAlmostEqual(good.ndcg, 1.0, places=3)
+
+    def test_essential_recall_is_stricter_than_recall(self):
+        """只召回佐证 B、漏掉必需 A：Recall=0.5，但必需召回=0。"""
+        m = retrieval_metrics(["B", "X"], self.case, k=3)
+        self.assertAlmostEqual(m.recall, 0.5)
+        self.assertAlmostEqual(m.essential_recall, 0.0)
+
+    def test_chunk_ids_are_normalized_to_parents(self):
+        """切分后检索返回 chunk id，必须归一成父文档再比对，否则指标直接归零。"""
+        m = retrieval_metrics(["A#c0", "A#c1", "B#c2"], self.case, k=3)
+        self.assertAlmostEqual(m.recall, 1.0)
+        # 同一父文档的多个 chunk 不能重复计入 Precision
+        self.assertAlmostEqual(m.precision, 2 / 2)
 
     def test_generation_metrics_detects_hallucinated_citation(self):
         m = generation_metrics(
@@ -61,6 +83,17 @@ class TestMetrics(unittest.TestCase):
         self.assertEqual(m.citation_precision, 1.0)
         self.assertEqual(m.distractor_leakage, 0.0)
         self.assertTrue(m.grounded)
+
+    def test_citation_support_rate_uses_claimed_count(self):
+        """支持率的分母是模型"声称"的引用数：声称 4 条只通过 1 条，就是 0.25。"""
+        m = generation_metrics(
+            citation_ids=["A"],
+            evidence_ids=["A", "B"],
+            case=self.case,
+            grounded=True,
+            citation_claims=4,
+        )
+        self.assertAlmostEqual(m.citation_support_rate, 0.25)
 
 
 if __name__ == "__main__":

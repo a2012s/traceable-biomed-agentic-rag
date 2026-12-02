@@ -323,9 +323,25 @@ function renderAnswer() {
   $('citeHint').textContent = `有效引用 ${(current.citations || []).length} 条`;
   const good = current.grounded;
   const decision = current.review_decision;
+  // 引用核验：分母是模型"声称"的唯一引用数，不是过滤后的数量——
+  // 用后者做分母永远是 100%，那正是这套校验要消除的自我印证。
+  const claims = current.citation_claims || 0;
+  const verified = (current.citations_verified || current.citations || []).length;
+  const verifyPill = claims
+    ? `<span class="pill ${verified >= claims ? 'good' : 'bad'}" title="quote 必须能在证据原文中逐字定位">引用可核验 ${verified}/${claims}</span>`
+    : '';
+  // 结论忠实度：引用全对 ≠ 结论被证据撑住，两个口径分开报。
+  // 分母只算"含可比内容（数字 / 拉丁实词）的结论段"——
+  // 跨语言语义核不了的段落不混进来充数。
+  const f = current.faithfulness || {};
+  const faithPill = f.n_checkable
+    ? `<span class="pill ${f.n_supported >= f.n_checkable ? 'good' : 'bad'}" title="带出处的结论段里，内容能被所引证据撑住的比例">结论可核验 ${f.n_supported}/${f.n_checkable}</span>`
+    : '';
   $('answerExtra').innerHTML = `
     <div class="status">
       <span class="pill ${good ? 'good' : 'bad'}">${good ? '证据充分' : '证据不足 · 已标注不确定性'}</span>
+      ${verifyPill}
+      ${faithPill}
       ${decision ? `<span class="pill ${decision === 'abort' ? 'bad' : 'good'}">人工决定：${esc(decision)}</span>` : ''}
       <span class="muted">数据源：${[...new Set((current.evidences || []).map(e => e.source))].join(' / ') || '无'}</span>
       <span class="muted">重写查询 ${(current.rewritten_queries || []).length} 条</span>
