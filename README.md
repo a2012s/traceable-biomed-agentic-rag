@@ -3,7 +3,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 [![Platform](https://img.shields.io/badge/platform-macOS%2014%2B-lightgrey.svg)](./macos/Package.swift)
 [![Python](https://img.shields.io/badge/python-3.11%2B-blue.svg)](./picore/pyproject.toml)
-[![Version](https://img.shields.io/badge/version-0.4.4-blue.svg)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-9.9.9-blue.svg)](./CHANGELOG.md)
 
 [English](./README.en.md) | 简体中文
 
